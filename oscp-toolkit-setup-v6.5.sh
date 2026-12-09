@@ -11,6 +11,11 @@ set -Eeuo pipefail
 # accesschk now pulled from the official signed Sysinternals zip, impacket no
 # longer force-installed via pip (uses apt/pipx to avoid Kali conflicts).
 # CopyFail (CVE-2026-31431) PoC hash re-verified and unchanged.
+# 2026-12-09: Added host arch detection (aarch64/amd64). Attacker-side binaries
+# (ligolo-proxy, bloodhound-cli, chisel local copy) now select matching arch.
+# Target binaries stay amd64 for OSCP x86_64 targets; arm64 variants downloaded
+# where available. Explicit skip + message when no arm64 asset exists.
+# 2026-12-09: arm64 curl now sourced from stunnel/static-curl (moparisthebest dropped aarch64).
 CHISEL_VER="${CHISEL_VER:-1.11.7}"
 LIGOLO_VER="${LIGOLO_VER:-0.8.3}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +29,14 @@ SKIP_GEM=0
 SKIP_CLONE=0
 FAILED=()
 WARNINGS=()
+
+# Host architecture detection (used for attacker-side binaries that must run on this box)
+HOST_ARCH="$(uname -m)"
+case "$HOST_ARCH" in
+    aarch64|arm64) HOST_ARCH_TAG="arm64" ;;
+    x86_64|amd64)  HOST_ARCH_TAG="amd64" ;;
+    *)             HOST_ARCH_TAG="unknown" ;;
+esac
 
 usage() {
 cat <<'EOF'
@@ -68,6 +81,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+echo "[*] Host architecture: $HOST_ARCH (mapped to $HOST_ARCH_TAG for binary selection)"
 mkdir -p "$TOOLKIT"/{linux/{enum,shells,pivot,exploits},windows/{enum,privesc,creds,ad,shells,pivot},webshells,attacker/{exploits,bloodhound-docker,source,decryptors,wordlists},templates/{linux,web,services}}
 cd "$TOOLKIT"
 
@@ -1242,8 +1256,13 @@ echo "============================================================"
 banner "LINUX ENUMERATION"
 echo "[+] LinPEAS..."
 dl linux/enum/linpeas.sh https://github.com/peass-ng/PEASS-ng/releases/latest/download/linpeas.sh
+# amd64 static binary is for typical OSCP x86_64 Linux targets
 dl linux/enum/linpeas_linux_amd64 https://github.com/peass-ng/PEASS-ng/releases/latest/download/linpeas_linux_amd64
 chmodx linux/enum/linpeas.sh linux/enum/linpeas_linux_amd64
+# arm64 static binary available; download for completeness / aarch64 targets
+echo "    → also fetching linpeas_linux_arm64 (available)"
+dl linux/enum/linpeas_linux_arm64 https://github.com/peass-ng/PEASS-ng/releases/latest/download/linpeas_linux_arm64
+chmodx linux/enum/linpeas_linux_arm64
 
 echo "[+] Linux Smart Enumeration (lse.sh)..."
 dl linux/enum/lse.sh https://raw.githubusercontent.com/diego-treitos/linux-smart-enumeration/master/lse.sh
@@ -1276,31 +1295,74 @@ dl linux/enum/linux-exploit-suggester-2.pl https://raw.githubusercontent.com/jon
 chmodx linux/enum/linux-exploit-suggester-2.pl
 
 banner "LINUX PROCESS MONITORING"
-echo "[+] pspy (64-bit + 32-bit)..."
+echo "[+] pspy (64-bit + 32-bit; no official arm64 binary)..."
 dl linux/enum/pspy64 https://github.com/DominicBreuker/pspy/releases/latest/download/pspy64
 dl linux/enum/pspy32 https://github.com/DominicBreuker/pspy/releases/latest/download/pspy32
 chmodx linux/enum/pspy64 linux/enum/pspy32
+echo "    → Skipping pspy arm64: DominicBreuker/pspy releases only provide pspy32/pspy64 (x86)"
 
 banner "LINUX NETWORKING / SHELLS"
-echo "[+] Static ncat..."
+echo "[+] Static binaries (primarily for transfer to x86_64 Linux targets)..."
+echo "[+] Static ncat (x86_64 only; no aarch64 asset in andrew-d/static-binaries)..."
 dl linux/shells/ncat https://github.com/andrew-d/static-binaries/raw/master/binaries/linux/x86_64/ncat
 chmodx linux/shells/ncat
+echo "    → Skipping ncat arm64: no aarch64 binary available in source repo"
 
-echo "[+] Static socat..."
+echo "[+] Static socat (x86_64 only; no aarch64 asset in andrew-d/static-binaries)..."
 dl linux/shells/socat https://github.com/andrew-d/static-binaries/raw/master/binaries/linux/x86_64/socat
 chmodx linux/shells/socat
+echo "    → Skipping socat arm64: no aarch64 binary available in source repo"
 
 echo "[+] Static curl..."
+# moparisthebest/static-curl dropped aarch64 after v8.11.0.
+# For arm64 hosts use stunnel/static-curl (actively maintained, musl builds).
+if [[ "$HOST_ARCH_TAG" == "arm64" ]]; then
+    echo "    → Host is arm64; fetching curl from stunnel/static-curl (musl)..."
+    CURL_ARM64_URL="https://github.com/stunnel/static-curl/releases/download/8.23.0-1/curl-linux-aarch64-musl-8.23.0-1.tar.xz"
+    CURL_TMP="$(mktemp -d)"
+    if curl -fL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 240 -o "$CURL_TMP/curl.tar.xz" "$CURL_ARM64_URL"; then
+        if tar -xJf "$CURL_TMP/curl.tar.xz" -C "$CURL_TMP"; then
+            # tarball contains a single 'curl' binary (or under a subdirectory)
+            CURL_BIN="$(find "$CURL_TMP" -type f -name curl -perm -u+x 2>/dev/null | head -1)"
+            if [[ -z "$CURL_BIN" ]]; then
+                CURL_BIN="$(find "$CURL_TMP" -type f -name curl 2>/dev/null | head -1)"
+            fi
+            if [[ -n "$CURL_BIN" && -s "$CURL_BIN" ]]; then
+                mkdir -p linux/shells
+                mv "$CURL_BIN" linux/shells/curl-aarch64
+                chmodx linux/shells/curl-aarch64
+                echo "    → Fetched and extracted curl-aarch64 (stunnel/static-curl musl 8.23.0-1)"
+            else
+                echo "    → Skipping curl-aarch64: extracted tarball but no curl binary found"
+                rm -f linux/shells/curl-aarch64
+            fi
+        else
+            echo "    → Skipping curl-aarch64: failed to extract tar.xz"
+            rm -f linux/shells/curl-aarch64
+        fi
+    else
+        echo "    → Skipping curl-aarch64: download from stunnel/static-curl failed"
+        rm -f linux/shells/curl-aarch64
+    fi
+    rm -rf "$CURL_TMP"
+fi
 dl linux/shells/curl https://github.com/moparisthebest/static-curl/releases/latest/download/curl-amd64
 chmodx linux/shells/curl
+echo "    → Also staged curl-amd64 for x86_64 targets"
 
-echo "[+] Static busybox..."
+echo "[+] Static busybox (x86_64 only from busybox.net path used)..."
 dl linux/shells/busybox https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox
 chmodx linux/shells/busybox
+echo "    → Skipping busybox arm64: no aarch64 binary at the hardcoded busybox.net URL"
 
 echo "[+] Static bash fallback..."
 dl linux/shells/bash-static https://github.com/robxu9/bash-static/releases/download/5.2.015-1.2.3-2/bash-linux-x86_64
 chmodx linux/shells/bash-static
+if [[ "$HOST_ARCH_TAG" == "arm64" ]]; then
+    echo "    → Host is arm64; also fetching bash-linux-aarch64 (available in same release)"
+    dl linux/shells/bash-static-arm64 https://github.com/robxu9/bash-static/releases/download/5.2.015-1.2.3-2/bash-linux-aarch64
+    chmodx linux/shells/bash-static-arm64
+fi
 
 banner "LINUX KERNEL EXPLOITS"
 echo "[+] DirtyPipe exploit sources..."
@@ -1308,9 +1370,13 @@ dl linux/exploits/dirtypipe-exploit.c https://raw.githubusercontent.com/Arinerro
 dl linux/exploits/dirtypipe-exploit-1.c https://raw.githubusercontent.com/AlexisAhmed/CVE-2022-0847-DirtyPipe-Exploits/main/exploit-1.c
 dl linux/exploits/dirtypipe-exploit-2.c https://raw.githubusercontent.com/AlexisAhmed/CVE-2022-0847-DirtyPipe-Exploits/main/exploit-2.c
 
-echo "[+] PwnKit self-contained binary..."
+echo "[+] PwnKit self-contained binary (prebuilt is amd64; source can be compiled for arm64)..."
 dl linux/exploits/pwnkit https://github.com/ly4k/PwnKit/raw/main/PwnKit
 chmodx linux/exploits/pwnkit
+if [[ "$HOST_ARCH_TAG" == "arm64" ]]; then
+    echo "    → Note: prebuilt PwnKit binary is x86-64 only. Compile from source for aarch64 targets/host:"
+    echo "       gcc -shared PwnKit.c -o PwnKit -Wl,-e,entry -fPIC   (after downloading the .c)"
+fi
 
 echo "[+] Copy Fail prereq checker, verified PoC fetcher, and README..."
 cat > linux/exploits/check-copyfail-prereqs.sh <<'EOF'
@@ -1463,16 +1529,29 @@ if have gcc && [[ "$DRY_RUN" != "1" ]]; then
 fi
 
 banner "LINUX PIVOTING"
-echo "[+] Chisel Linux amd64..."
+echo "[+] Chisel Linux (amd64 for typical OSCP targets)..."
 dl_gz linux/pivot/chisel "https://github.com/jpillora/chisel/releases/download/v${CHISEL_VER}/chisel_${CHISEL_VER}_linux_amd64.gz"
 chmodx linux/pivot/chisel
+if [[ "$HOST_ARCH_TAG" == "arm64" ]]; then
+    echo "    → Host is arm64; also fetching chisel linux_arm64 for local use"
+    dl_gz linux/pivot/chisel-arm64 "https://github.com/jpillora/chisel/releases/download/v${CHISEL_VER}/chisel_${CHISEL_VER}_linux_arm64.gz"
+    chmodx linux/pivot/chisel-arm64
+fi
 
-echo "[+] Ligolo-ng agent Linux amd64..."
+echo "[+] Ligolo-ng agent Linux (amd64 for typical OSCP targets)..."
 dl_targz_dir linux/pivot "https://github.com/nicocha30/ligolo-ng/releases/download/v${LIGOLO_VER}/ligolo-ng_agent_${LIGOLO_VER}_linux_amd64.tar.gz"
 for f in linux/pivot/ligolo-ng_agent linux/pivot/ligolo-ng_agent_*_linux_amd64 linux/pivot/agent; do
     [[ -f "$f" ]] && mv -f "$f" linux/pivot/ligolo-agent 2>/dev/null && break
 done
 chmodx linux/pivot/ligolo-agent
+if [[ "$HOST_ARCH_TAG" == "arm64" ]]; then
+    echo "    → Host is arm64; also fetching ligolo-ng agent linux_arm64"
+    dl_targz_dir linux/pivot "https://github.com/nicocha30/ligolo-ng/releases/download/v${LIGOLO_VER}/ligolo-ng_agent_${LIGOLO_VER}_linux_arm64.tar.gz"
+    for f in linux/pivot/ligolo-ng_agent linux/pivot/ligolo-ng_agent_*_linux_arm64 linux/pivot/agent; do
+        [[ -f "$f" ]] && mv -f "$f" linux/pivot/ligolo-agent-arm64 2>/dev/null && break
+    done
+    chmodx linux/pivot/ligolo-agent-arm64
+fi
 
 # ╔══════════════════════════════════════════════════════════════════════════════╗
 # ║  WINDOWS — transfer these to Windows targets                               ║
@@ -1755,34 +1834,64 @@ ASPXEOF
 # ╚══════════════════════════════════════════════════════════════════════════════╝
 
 banner "ATTACKER-SIDE TOOLS"
-echo "[+] Ligolo-ng proxy Linux amd64..."
-dl_targz_dir attacker "https://github.com/nicocha30/ligolo-ng/releases/download/v${LIGOLO_VER}/ligolo-ng_proxy_${LIGOLO_VER}_linux_amd64.tar.gz"
-for f in attacker/proxy attacker/ligolo-ng_proxy*; do
-    [[ -f "$f" ]] && mv -f "$f" attacker/ligolo-proxy 2>/dev/null && break
-done
-chmodx attacker/ligolo-proxy
+echo "[+] Ligolo-ng proxy (host architecture: $HOST_ARCH_TAG)..."
+if [[ "$HOST_ARCH_TAG" == "arm64" ]]; then
+    dl_targz_dir attacker "https://github.com/nicocha30/ligolo-ng/releases/download/v${LIGOLO_VER}/ligolo-ng_proxy_${LIGOLO_VER}_linux_arm64.tar.gz"
+elif [[ "$HOST_ARCH_TAG" == "amd64" ]]; then
+    dl_targz_dir attacker "https://github.com/nicocha30/ligolo-ng/releases/download/v${LIGOLO_VER}/ligolo-ng_proxy_${LIGOLO_VER}_linux_amd64.tar.gz"
+else
+    echo "    → Skipping ligolo-ng proxy: unsupported host arch $HOST_ARCH"
+    warn "ligolo-ng proxy skipped (no matching binary for $HOST_ARCH)"
+fi
+if [[ "$HOST_ARCH_TAG" != "unknown" ]]; then
+    for f in attacker/proxy attacker/ligolo-ng_proxy*; do
+        [[ -f "$f" ]] && mv -f "$f" attacker/ligolo-proxy 2>/dev/null && break
+    done
+    chmodx attacker/ligolo-proxy
+fi
 
-echo "[+] Chisel attacker copy..."
-if [[ -f linux/pivot/chisel ]]; then cp -f linux/pivot/chisel attacker/chisel || true; fi
+echo "[+] Chisel attacker copy (host architecture)..."
+if [[ "$HOST_ARCH_TAG" == "arm64" ]]; then
+    if [[ -f linux/pivot/chisel-arm64 ]]; then
+        cp -f linux/pivot/chisel-arm64 attacker/chisel || true
+    else
+        dl_gz attacker/chisel "https://github.com/jpillora/chisel/releases/download/v${CHISEL_VER}/chisel_${CHISEL_VER}_linux_arm64.gz"
+    fi
+elif [[ "$HOST_ARCH_TAG" == "amd64" ]]; then
+    if [[ -f linux/pivot/chisel ]]; then cp -f linux/pivot/chisel attacker/chisel || true; fi
+else
+    echo "    → Skipping chisel attacker copy: unsupported host arch $HOST_ARCH"
+fi
 chmodx attacker/chisel
 
 echo "[+] Certipy..."
 pip_install certipy-ad
 
-echo "[+] BloodHound CE CLI for Docker workflow..."
+echo "[+] BloodHound CE CLI for Docker workflow (host architecture: $HOST_ARCH_TAG)..."
 rm -rf attacker/bloodhound-docker/cli-extract
 mkdir -p attacker/bloodhound-docker/cli-extract
 if [[ "$DRY_RUN" == "1" ]]; then
-    echo "       dry-run: would download SpecterOps bloodhound-cli"
+    echo "       dry-run: would download SpecterOps bloodhound-cli ($HOST_ARCH_TAG)"
 else
-    dl_targz_dir attacker/bloodhound-docker/cli-extract https://github.com/SpecterOps/bloodhound-cli/releases/latest/download/bloodhound-cli-linux-amd64.tar.gz
-    BHCLI="$(find attacker/bloodhound-docker/cli-extract -type f -name 'bloodhound-cli' | head -n 1 || true)"
-    if [[ -n "$BHCLI" ]]; then
-        mv -f "$BHCLI" attacker/bloodhound-docker/bloodhound-cli
-        chmod +x attacker/bloodhound-docker/bloodhound-cli
-        rm -rf attacker/bloodhound-docker/cli-extract
+    BH_URL=""
+    if [[ "$HOST_ARCH_TAG" == "arm64" ]]; then
+        BH_URL="https://github.com/SpecterOps/bloodhound-cli/releases/latest/download/bloodhound-cli-linux-arm64.tar.gz"
+    elif [[ "$HOST_ARCH_TAG" == "amd64" ]]; then
+        BH_URL="https://github.com/SpecterOps/bloodhound-cli/releases/latest/download/bloodhound-cli-linux-amd64.tar.gz"
     else
-        fail_or_continue "bloodhound-cli binary extraction"
+        echo "    → Skipping bloodhound-cli: no matching binary for host arch $HOST_ARCH"
+        warn "bloodhound-cli skipped (unsupported arch)"
+    fi
+    if [[ -n "$BH_URL" ]]; then
+        dl_targz_dir attacker/bloodhound-docker/cli-extract "$BH_URL"
+        BHCLI="$(find attacker/bloodhound-docker/cli-extract -type f -name 'bloodhound-cli' | head -n 1 || true)"
+        if [[ -n "$BHCLI" ]]; then
+            mv -f "$BHCLI" attacker/bloodhound-docker/bloodhound-cli
+            chmod +x attacker/bloodhound-docker/bloodhound-cli
+            rm -rf attacker/bloodhound-docker/cli-extract
+        else
+            fail_or_continue "bloodhound-cli binary extraction"
+        fi
     fi
 fi
 
@@ -1796,8 +1905,16 @@ echo "[+] NetExec..."
 if have nxc || have netexec; then echo "    → netexec already installed"; else pip_install netexec; fi
 
 echo "[+] Kerbrute..."
-dl attacker/kerbrute https://github.com/ropnop/kerbrute/releases/latest/download/kerbrute_linux_amd64
-chmodx attacker/kerbrute
+if [[ "$HOST_ARCH_TAG" == "arm64" ]]; then
+    echo "    → Skipping kerbrute: ropnop/kerbrute releases have no linux_arm64 binary (only amd64/386)."
+    echo "    → To use on aarch64 Kali, clone and compile: git clone https://github.com/ropnop/kerbrute && make linux (after adding arm64 to ARCHS in Makefile if needed)"
+    warn "kerbrute skipped (no arm64 prebuilt binary)"
+elif [[ "$HOST_ARCH_TAG" == "amd64" ]]; then
+    dl attacker/kerbrute https://github.com/ropnop/kerbrute/releases/latest/download/kerbrute_linux_amd64
+    chmodx attacker/kerbrute
+else
+    echo "    → Skipping kerbrute: unsupported host arch $HOST_ARCH"
+fi
 
 echo "[+] Impacket..."
 # On modern Kali, impacket ships as the apt package python3-impacket (installed by
